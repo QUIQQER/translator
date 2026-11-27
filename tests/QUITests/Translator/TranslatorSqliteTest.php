@@ -184,6 +184,46 @@ class TranslatorSqliteTest extends TestCase
         });
     }
 
+    public function testDeferredPublicationKeepsPhpCurrentUntilTheFullBuild(): void
+    {
+        $this->withLocaleDirectory(function (string $directory): void {
+            $Locale = $this->createPartialMock(QUI\Locale::class, ['dir']);
+            $Locale->method('dir')->willReturn($directory);
+            QUI::$Locale = $Locale;
+
+            $group = 'phpunit/install';
+            $identity = ['groups' => $group, 'var' => 'message'];
+            $this->connection->insert(Translator::table(), $identity + [
+                'datatype' => 'php,js', 'de' => 'First text', 'en' => 'First text'
+            ]);
+
+            Translator::deferJavaScriptPublication();
+
+            try {
+                Translator::publish($group);
+                self::assertSame('First text', $Locale->getByLang('en', $group, 'message'));
+                self::assertFileDoesNotExist($directory . 'bin/_contexts/manifest.json');
+                self::assertFileDoesNotExist($directory . 'bin/' . $group . '/en.js');
+
+                $this->connection->update(Translator::table(), ['en_edit' => 'Edited text'], $identity);
+                Translator::publish($group);
+                self::assertSame('Edited text', $Locale->getByLang('en', $group, 'message'));
+                self::assertFileDoesNotExist($directory . 'bin/_contexts/manifest.json');
+            } finally {
+                Translator::create();
+            }
+
+            $files = Translator::getJSContextTranslationFiles('en', 'frontend');
+            $bundle = reset($files);
+            self::assertIsString($bundle);
+            self::assertStringContainsString('Edited text', file_get_contents($bundle));
+
+            $this->connection->update(Translator::table(), ['en_edit' => 'Standalone text'], $identity);
+            Translator::publish($group);
+            self::assertStringContainsString('Standalone text', file_get_contents($bundle));
+        });
+    }
+
     public function testCreatePreservesIniContentsAcrossGroupsAndLanguages(): void
     {
         $this->withLocaleDirectory(function (string $directory): void {

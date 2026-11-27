@@ -104,6 +104,8 @@ class Translator
      */
     protected static ?string $localePublishVersion = null;
 
+    private static bool $javaScriptPublicationDeferred = false;
+
     private static ?Connection $contextSchemaConnection = null;
 
     private static ?string $contextSchemaTable = null;
@@ -1596,16 +1598,59 @@ class Translator
         }
     }
 
+    /** Keep PHP translations current until the setup publishes the complete collection. */
+    public static function deferJavaScriptPublication(): void
+    {
+        self::$javaScriptPublicationDeferred = true;
+    }
+
     /** Publish the complete collection using stable context paths. */
     public static function create(): void
     {
+        self::$javaScriptPublicationDeferred = false;
         self::publishCollection(null);
     }
 
     /** Publish a group; all JavaScript views share one effective collection. */
     public static function publish(string $group): void
     {
+        if (self::$javaScriptPublicationDeferred) {
+            self::publishPhpGroup($group);
+            return;
+        }
+
         self::publishCollection($group);
+    }
+
+    private static function publishPhpGroup(string $group): void
+    {
+        self::ensureContextSchema();
+
+        PublicationTransaction::withLock(self::dir(), static function () use ($group): void {
+            $languages = self::langs();
+            $rows = self::fetchDbal([
+                'from' => self::table(),
+                'where' => ['groups' => $group],
+                'order' => ['priority' => 'ASC', 'package' => 'ASC', 'id' => 'ASC']
+            ]);
+            $phpRows = array_filter($rows, static fn (array $row): bool => $row['datatype'] !== 'js');
+            $preparedRows = self::preparePublicationRows(array_values($phpRows), $languages);
+
+            try {
+                self::writeGroupPhpLocaleFiles($group, $preparedRows, $languages, static function (
+                    string $file,
+                    string $content
+                ): void {
+                    if (!QUIFile::mkdir(dirname($file))) {
+                        throw new QUI\Exception('Unable to create locale file directory: ' . dirname($file));
+                    }
+
+                    PublicationTransaction::writeFile($file, $content);
+                });
+            } finally {
+                QUI::getLocale()->refresh();
+            }
+        }, self::finishPublication(...));
     }
 
     /**
@@ -1763,7 +1808,7 @@ class Translator
             if ($complete) {
                 self::createLegacyFiles($freshRows, $languages, $Publication);
             } else {
-                self::publishLegacyFiles($group, $freshRows, $languages, $Publication);
+                self::writeGroupPhpLocaleFiles($group, $freshRows, $languages, $Publication->stage(...));
             }
 
             self::writeLegacyCollection($collection['legacy'], $languages, $Publication);
@@ -2051,12 +2096,13 @@ class Translator
     /**
      * @param list<array<string, mixed>> $rows
      * @param list<string> $languages
+     * @param callable(string, string): void $write
      */
-    private static function publishLegacyFiles(
+    private static function writeGroupPhpLocaleFiles(
         string $group,
         array $rows,
         array $languages,
-        PublicationTransaction $Publication
+        callable $write
     ): void {
         $dir = self::dir();
 
@@ -2136,7 +2182,7 @@ class Translator
             // set data
             $iniFile = $folder . str_replace('/', '_', $group) . '.ini.php';
 
-            $Publication->stage($iniFile, $iniContent);
+            $write($iniFile, $iniContent);
         }
     }
 
